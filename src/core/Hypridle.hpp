@@ -26,6 +26,8 @@ class CHypridle {
         std::string                      conditionCmd     = "";
         int64_t                          conditionRetry   = 0;
         SP<Hyprutils::EventLoop::ITimer> conditionTimer   = nullptr;
+        uint64_t                         timeout          = 0;
+        bool                             whileLocked      = false; // notification only exists while the session is locked
     };
 
     struct SDbusInhibitCookie {
@@ -74,6 +76,8 @@ class CHypridle {
     bool                                setupDBusLoopState(SDBusLoopState& state, sdbus::IConnection* connection, const char* name);
     void                                processDBusEvents(SDBusLoopState& state);
     void                                updateDBusPollData(SDBusLoopState& state);
+    void                                createNotification(SIdleListener& listener);
+    void                                destroyNotification(SIdleListener& listener);
 
     bool    m_isLocked      = false;
     int64_t m_iInhibitLocks = 0;

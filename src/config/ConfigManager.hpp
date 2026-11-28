@@ -20,6 +20,7 @@ class CConfigManager {
         bool        ignoreInhibit  = false;
         std::string conditionCmd   = "";
         int64_t     conditionRetry = 0;
+        bool        whileLocked    = false;
     };
 
     std::vector<STimeoutRule>  getRules();

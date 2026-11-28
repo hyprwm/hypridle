@@ -64,9 +64,7 @@ void CHypridle::run() {
         exit(1);
     }
 
-    static const auto IGNOREWAYLANDINHIBIT = g_pConfigManager->getValue<Hyprlang::INT>("general:ignore_wayland_inhibit");
-
-    const auto        RULES = g_pConfigManager->getRules();
+    const auto RULES = g_pConfigManager->getRules();
     m_sWaylandIdleState.listeners.resize(RULES.size());
 
     Debug::log(LOG, "found {} rules", RULES.size());
@@ -80,21 +78,18 @@ void CHypridle::run() {
         l.conditionCmd   = r.conditionCmd;
         l.conditionRetry = r.conditionRetry;
         l.conditionTimer = m_sEventLoop.loop->addTimer(std::nullopt, [this, &l](ITimer&) { onConditionRetry(&l); });
+        l.timeout        = r.timeout;
+        l.whileLocked    = r.whileLocked;
 
-        if (*IGNOREWAYLANDINHIBIT || r.ignoreInhibit)
-            l.notification =
-                makeShared<CCExtIdleNotificationV1>(m_sWaylandIdleState.notifier->sendGetInputIdleNotification(r.timeout * 1000 /* ms */, m_sWaylandState.seat->resource()));
-        else
-            l.notification =
-                makeShared<CCExtIdleNotificationV1>(m_sWaylandIdleState.notifier->sendGetIdleNotification(r.timeout * 1000 /* ms */, m_sWaylandState.seat->resource()));
-
-        l.notification->setData(&m_sWaylandIdleState.listeners[i]);
-
-        l.notification->setIdled([this](CCExtIdleNotificationV1* n) { onIdled((CHypridle::SIdleListener*)n->data()); });
-        l.notification->setResumed([this](CCExtIdleNotificationV1* n) { onResumed((CHypridle::SIdleListener*)n->data()); });
+        // while_locked listeners are armed in onLocked()
+        if (!l.whileLocked)
+            createNotification(l);
     }
 
     wl_display_roundtrip(m_sWaylandState.display);
+
+    if (!m_sWaylandState.lockNotifier && std::ranges::any_of(m_sWaylandIdleState.listeners, [](const auto& l) { return l.whileLocked; }))
+        Debug::log(WARN, "Compositor is missing hyprland-lock-notify-v1! Listeners with while_locked will never fire.");
 
     if (m_sWaylandState.lockNotifier) {
         m_sWaylandState.lockNotification = makeShared<CCHyprlandLockNotificationV1>(m_sWaylandState.lockNotifier->sendGetLockNotification());
@@ -152,6 +147,29 @@ void CHypridle::run() {
     if (m_inhibitSleepBehavior != SLEEP_INHIBIT_NONE)
         inhibitSleep();
     enterEventLoop();
+}
+
+void CHypridle::createNotification(SIdleListener& l) {
+    static const auto IGNOREWAYLANDINHIBIT = g_pConfigManager->getValue<Hyprlang::INT>("general:ignore_wayland_inhibit");
+
+    if (*IGNOREWAYLANDINHIBIT || l.ignoreInhibit)
+        l.notification =
+            makeShared<CCExtIdleNotificationV1>(m_sWaylandIdleState.notifier->sendGetInputIdleNotification(l.timeout * 1000 /* ms */, m_sWaylandState.seat->resource()));
+    else
+        l.notification = makeShared<CCExtIdleNotificationV1>(m_sWaylandIdleState.notifier->sendGetIdleNotification(l.timeout * 1000 /* ms */, m_sWaylandState.seat->resource()));
+
+    l.notification->setData(&l);
+
+    l.notification->setIdled([this](CCExtIdleNotificationV1* n) { onIdled((CHypridle::SIdleListener*)n->data()); });
+    l.notification->setResumed([this](CCExtIdleNotificationV1* n) { onResumed((CHypridle::SIdleListener*)n->data()); });
+}
+
+void CHypridle::destroyNotification(SIdleListener& l) {
+    if (!l.notification)
+        return;
+
+    l.notification->sendDestroy();
+    l.notification.reset();
 }
 
 static bool runConditionCmd(const std::string& cmd) {
@@ -448,13 +466,7 @@ void CHypridle::onInhibit(bool lock) {
     }
 
     if (m_iInhibitLocks == 0) {
-        static const auto IGNOREWAYLANDINHIBIT = g_pConfigManager->getValue<Hyprlang::INT>("general:ignore_wayland_inhibit");
-
-        const auto        RULES = g_pConfigManager->getRules();
-        for (size_t i = 0; i < RULES.size(); ++i) {
-            auto&       l = m_sWaylandIdleState.listeners[i];
-            const auto& r = RULES[i];
-
+        for (auto& l : m_sWaylandIdleState.listeners) {
             // Only re-arm listeners whose idled event was swallowed by an inhibitor. Recreating a listener whose on-timeout already ran would drop
             // its pending resumed event (a new notification starts out non-idle), so its on-resume would never run.
             if (!l.idleWasInhibited)
@@ -462,19 +474,8 @@ void CHypridle::onInhibit(bool lock) {
 
             Debug::log(LOG, "Re-arming rule {:x}, its idle was inhibited", (uintptr_t)&l);
             l.idleWasInhibited = false;
-            l.notification->sendDestroy();
-
-            if (*IGNOREWAYLANDINHIBIT || r.ignoreInhibit)
-                l.notification =
-                    makeShared<CCExtIdleNotificationV1>(m_sWaylandIdleState.notifier->sendGetInputIdleNotification(r.timeout * 1000 /* ms */, m_sWaylandState.seat->resource()));
-            else
-                l.notification =
-                    makeShared<CCExtIdleNotificationV1>(m_sWaylandIdleState.notifier->sendGetIdleNotification(r.timeout * 1000 /* ms */, m_sWaylandState.seat->resource()));
-
-            l.notification->setData(&m_sWaylandIdleState.listeners[i]);
-
-            l.notification->setIdled([this](CCExtIdleNotificationV1* n) { onIdled((CHypridle::SIdleListener*)n->data()); });
-            l.notification->setResumed([this](CCExtIdleNotificationV1* n) { onResumed((CHypridle::SIdleListener*)n->data()); });
+            destroyNotification(l);
+            createNotification(l);
         }
     }
 
@@ -483,6 +484,18 @@ void CHypridle::onInhibit(bool lock) {
 
 void CHypridle::onLocked() {
     Debug::log(LOG, "Wayland session got locked");
+
+    // Arm while_locked listeners.
+    if (!m_isLocked) {
+        for (auto& l : m_sWaylandIdleState.listeners) {
+            if (!l.whileLocked)
+                continue;
+
+            Debug::log(LOG, "Arming while_locked rule {:x} ({}s)", (uintptr_t)&l, l.timeout);
+            createNotification(l);
+        }
+    }
+
     m_isLocked = true;
 
     static const auto LOCKCMD = g_pConfigManager->getValue<Hyprlang::STRING>("general:on_lock_cmd");
@@ -504,6 +517,23 @@ void CHypridle::onLocked() {
 void CHypridle::onUnlocked() {
     Debug::log(LOG, "Wayland session got unlocked");
     m_isLocked = false;
+
+    // Disarm while_locked listeners.
+    for (auto& l : m_sWaylandIdleState.listeners) {
+        if (!l.whileLocked)
+            continue;
+
+        Debug::log(LOG, "Disarming while_locked rule {:x}", (uintptr_t)&l);
+        destroyNotification(l);
+        l.idleWasInhibited = false;
+        l.conditionTimer->updateTimeout(std::nullopt);
+
+        if (l.onTimeoutFired) {
+            l.onTimeoutFired = false;
+            if (!l.onRestore.empty())
+                spawn(l.onRestore);
+        }
+    }
 
     if (m_sDBUSState.screenSaverObjects.size() > 0) {
         auto obj = m_sDBUSState.screenSaverObjects[0].get();
