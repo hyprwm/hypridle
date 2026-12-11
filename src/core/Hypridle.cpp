@@ -23,6 +23,14 @@ CHypridle::CHypridle() {
 }
 
 void CHypridle::run() {
+    auto loop = IEventLoop::create();
+    if (!loop) {
+        Debug::log(CRIT, "[core] Couldn't create the event loop ({})", loop.error());
+        exit(1);
+    }
+
+    m_sEventLoop.loop = *loop;
+
     m_sWaylandState.registry = makeShared<CCWlRegistry>((wl_proxy*)wl_display_get_registry(m_sWaylandState.display));
     m_sWaylandState.registry->setGlobal([this](CCWlRegistry* r, uint32_t name, const char* interface, uint32_t version) {
         const std::string IFACE = interface;
@@ -71,6 +79,7 @@ void CHypridle::run() {
         l.ignoreInhibit  = r.ignoreInhibit;
         l.conditionCmd   = r.conditionCmd;
         l.conditionRetry = r.conditionRetry;
+        l.conditionTimer = m_sEventLoop.loop->addTimer(std::nullopt, [this, &l](ITimer&) { onConditionRetry(&l); });
 
         if (*IGNOREWAYLANDINHIBIT || r.ignoreInhibit)
             l.notification =
@@ -143,10 +152,6 @@ void CHypridle::run() {
     if (m_inhibitSleepBehavior != SLEEP_INHIBIT_NONE)
         inhibitSleep();
     enterEventLoop();
-}
-
-static int64_t nowMonotonic() {
-    return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
 static bool runConditionCmd(const std::string& cmd) {
@@ -308,14 +313,6 @@ void CHypridle::updateDBusPollData(SDBusLoopState& state) {
 }
 
 void CHypridle::enterEventLoop() {
-    auto loop = IEventLoop::create();
-    if (!loop) {
-        Debug::log(CRIT, "[core] Couldn't create the event loop ({})", loop.error());
-        exit(1);
-    }
-
-    m_sEventLoop.loop = *loop;
-
     m_sEventLoop.wayland = addCoreSource(wl_display_get_fd(m_sWaylandState.display), "Wayland", [this](FdEventMask events) {
         if (!(events & (eEventMask::READABLE | eEventMask::WRITABLE)))
             return;
@@ -345,28 +342,6 @@ void CHypridle::enterEventLoop() {
 
         if (m_sEventLoop.screenSaver.connection)
             updateDBusPollData(m_sEventLoop.screenSaver);
-    });
-
-    // Check condition_cmd retries for pending listeners
-    m_sEventLoop.conditionRetry = m_sEventLoop.loop->addTimer(std::chrono::seconds(5), [this](ITimer& self) {
-        const auto now = nowMonotonic();
-        for (auto& l : m_sWaylandIdleState.listeners) {
-            if (!l.conditionPending || now < l.conditionRetryAt)
-                continue;
-
-            Debug::log(LOG, "Retrying condition_cmd for rule {:x}", (uintptr_t)&l);
-            if (runConditionCmd(l.conditionCmd)) {
-                l.conditionPending = false;
-                l.onTimeoutFired = true;
-                Debug::log(LOG, "Condition met, running {}", l.onTimeout);
-                spawn(l.onTimeout);
-            } else {
-                l.conditionRetryAt = now + l.conditionRetry;
-                Debug::log(LOG, "Condition still not met, retrying in {}s", l.conditionRetry);
-            }
-        }
-
-        self.updateTimeout(std::chrono::seconds(5));
     });
 
     updateDBusPollData(m_sEventLoop.system);
@@ -411,8 +386,7 @@ void CHypridle::onIdled(SIdleListener* pListener) {
         if (!runConditionCmd(pListener->conditionCmd)) {
             if (pListener->conditionRetry > 0) {
                 Debug::log(LOG, "condition_cmd blocked on-timeout, retrying in {}s", pListener->conditionRetry);
-                pListener->conditionPending = true;
-                pListener->conditionRetryAt = nowMonotonic() + pListener->conditionRetry;
+                pListener->conditionTimer->updateTimeout(std::chrono::seconds(pListener->conditionRetry));
             } else {
                 Debug::log(LOG, "condition_cmd blocked on-timeout, no retry configured");
             }
@@ -432,7 +406,7 @@ void CHypridle::onResumed(SIdleListener* pListener) {
     // Any input means the user is no longer idle for *any* rule, so cancel all
     // pending condition retries, not just this listener's.
     for (auto& l : m_sWaylandIdleState.listeners)
-        l.conditionPending = false;
+        l.conditionTimer->updateTimeout(std::nullopt);
 
     // If on-timeout never actually executed (was inhibited), skip on-resume too
     if (!pListener->onTimeoutFired) {
@@ -449,6 +423,20 @@ void CHypridle::onResumed(SIdleListener* pListener) {
 
     Debug::log(LOG, "Running {}", pListener->onRestore);
     spawn(pListener->onRestore);
+}
+
+void CHypridle::onConditionRetry(SIdleListener* pListener) {
+    Debug::log(LOG, "Retrying condition_cmd for rule {:x}", (uintptr_t)pListener);
+
+    if (!runConditionCmd(pListener->conditionCmd)) {
+        Debug::log(LOG, "Condition still not met, retrying in {}s", pListener->conditionRetry);
+        pListener->conditionTimer->updateTimeout(std::chrono::seconds(pListener->conditionRetry));
+        return;
+    }
+
+    pListener->onTimeoutFired = true;
+    Debug::log(LOG, "Condition met, running {}", pListener->onTimeout);
+    spawn(pListener->onTimeout);
 }
 
 void CHypridle::onInhibit(bool lock) {

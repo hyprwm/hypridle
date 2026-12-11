@@ -17,16 +17,15 @@ class CHypridle {
     CHypridle();
 
     struct SIdleListener {
-        SP<CCExtIdleNotificationV1> notification      = nullptr;
-        std::string                 onTimeout         = "";
-        std::string                 onRestore         = "";
-        bool                        ignoreInhibit     = false;
-        bool                        onTimeoutFired    = false;
-        bool                        idleWasInhibited  = false;
-        std::string                 conditionCmd      = "";
-        int64_t                     conditionRetry    = 0;
-        bool                        conditionPending  = false;
-        int64_t                     conditionRetryAt  = 0;
+        SP<CCExtIdleNotificationV1>      notification     = nullptr;
+        std::string                      onTimeout        = "";
+        std::string                      onRestore        = "";
+        bool                             ignoreInhibit    = false;
+        bool                             onTimeoutFired   = false;
+        bool                             idleWasInhibited = false;
+        std::string                      conditionCmd     = "";
+        int64_t                          conditionRetry   = 0;
+        SP<Hyprutils::EventLoop::ITimer> conditionTimer   = nullptr;
     };
 
     struct SDbusInhibitCookie {
@@ -41,6 +40,7 @@ class CHypridle {
 
     void               onIdled(SIdleListener*);
     void               onResumed(SIdleListener*);
+    void               onConditionRetry(SIdleListener*);
 
     void               onInhibit(bool lock);
 
@@ -114,7 +114,6 @@ class CHypridle {
         bool                                        waylandWantsWrite = false;
         SP<Hyprutils::EventLoop::IPostDispatchHook> waylandFlush;
         SP<Hyprutils::EventLoop::IPostDispatchHook> dbusPoll;
-        SP<Hyprutils::EventLoop::ITimer>            conditionRetry;
         SDBusLoopState                              system;
         SDBusLoopState                              screenSaver;
     } m_sEventLoop;
