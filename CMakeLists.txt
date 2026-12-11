@@ -34,7 +34,6 @@ configure_file(systemd/hypridle.service.in systemd/hypridle.service @ONLY)
 # dependencies
 message(STATUS "Checking deps...")
 
-find_package(Threads REQUIRED)
 find_package(PkgConfig REQUIRED)
 find_package(hyprwayland-scanner 0.4.4 REQUIRED)
 pkg_check_modules(
@@ -44,12 +43,12 @@ pkg_check_modules(
   wayland-client
   wayland-protocols
   hyprlang>=0.6.0
-  hyprutils>=0.2.0
+  hyprutils>=0.14.2
   sdbus-c++>=0.2.0)
 
 file(GLOB_RECURSE SRCFILES CONFIGURE_DEPENDS "src/*.cpp")
 add_executable(hypridle ${SRCFILES})
-target_link_libraries(hypridle PRIVATE rt Threads::Threads PkgConfig::deps)
+target_link_libraries(hypridle PRIVATE rt PkgConfig::deps)
 
 # protocols
 pkg_get_variable(WAYLAND_PROTOCOLS_DIR wayland-protocols pkgdatadir)

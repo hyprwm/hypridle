@@ -4,7 +4,7 @@
 #include <vector>
 #include <sdbus-c++/sdbus-c++.h>
 #include <hyprutils/os/FileDescriptor.hpp>
-#include <condition_variable>
+#include <hyprutils/eventLoop/EventLoop.hpp>
 
 #include "wayland.hpp"
 #include "ext-idle-notify-v1.hpp"
@@ -57,10 +57,24 @@ class CHypridle {
     void               uninhibitSleep();
 
   private:
-    void    setupDBUS();
-    void    enterEventLoop();
+    struct SDBusLoopState {
+        sdbus::IConnection*                 connection = nullptr;
+        SP<Hyprutils::EventLoop::IFDSource> fd;
+        SP<Hyprutils::EventLoop::IFDSource> eventFd;
+        SP<Hyprutils::EventLoop::ITimer>    timeout;
+        bool                                wantsWrite = false;
+        std::chrono::microseconds           deadline   = std::chrono::microseconds::max();
+    };
 
-    bool    m_bTerminate    = false;
+    void                                setupDBUS();
+    void                                enterEventLoop();
+
+    SP<Hyprutils::EventLoop::IFDSource> addCoreSource(int fd, const char* name, std::function<void(Hyprutils::EventLoop::FdEventMask)>&& callback);
+    bool                                processWaylandEvents(bool read);
+    bool                                setupDBusLoopState(SDBusLoopState& state, sdbus::IConnection* connection, const char* name);
+    void                                processDBusEvents(SDBusLoopState& state);
+    void                                updateDBusPollData(SDBusLoopState& state);
+
     bool    m_isLocked      = false;
     int64_t m_iInhibitLocks = 0;
 
@@ -93,13 +107,17 @@ class CHypridle {
         Hyprutils::OS::CFileDescriptor               sleepInhibitFd;
     } m_sDBUSState;
 
+    // last, so the loop and its sources go before the connections they watch
     struct {
-        std::condition_variable loopSignal;
-        std::mutex              loopMutex;
-        std::atomic<bool>       shouldProcess = false;
-        std::mutex              loopRequestMutex;
-        std::mutex              eventLock;
-    } m_sEventLoopInternals;
+        SP<Hyprutils::EventLoop::IEventLoop>        loop;
+        SP<Hyprutils::EventLoop::IFDSource>         wayland;
+        bool                                        waylandWantsWrite = false;
+        SP<Hyprutils::EventLoop::IPostDispatchHook> waylandFlush;
+        SP<Hyprutils::EventLoop::IPostDispatchHook> dbusPoll;
+        SP<Hyprutils::EventLoop::ITimer>            conditionRetry;
+        SDBusLoopState                              system;
+        SDBusLoopState                              screenSaver;
+    } m_sEventLoop;
 };
 
 inline std::unique_ptr<CHypridle> g_pHypridle;

@@ -9,9 +9,10 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <algorithm>
-#include <thread>
-#include <mutex>
+#include <cstring>
 #include <hyprutils/os/Process.hpp>
+
+using namespace Hyprutils::EventLoop;
 
 CHypridle::CHypridle() {
     m_sWaylandState.display = wl_display_connect(nullptr);
@@ -164,104 +165,190 @@ static bool runConditionCmd(const std::string& cmd) {
 
 static void spawn(const std::string& args);
 
-void CHypridle::enterEventLoop() {
+SP<IFDSource> CHypridle::addCoreSource(int fd, const char* name, std::function<void(FdEventMask)>&& callback) {
+    // the library keeps owning its fd, the event loop owns a duplicate
+    Hyprutils::OS::CFileDescriptor duplicated{fcntl(fd, F_DUPFD_CLOEXEC, 0)};
+    if (!duplicated.isValid()) {
+        Debug::log(CRIT, "[core] Couldn't duplicate the {} fd: {}", name, strerror(errno));
+        return nullptr;
+    }
 
-    nfds_t pollfdsCount = m_sDBUSState.screenSaverServiceConnection ? 3 : 2;
+    auto source = m_sEventLoop.loop->addFD(std::move(duplicated), eEventMask::READABLE, [name, callback = std::move(callback)](IFDSource& self, FdEventMask events) {
+        callback(events);
 
-    pollfd pollfds[] = {
-        {
-            .fd     = m_sDBUSState.connection->getEventLoopPollData().fd,
-            .events = POLLIN,
-        },
-        {
-            .fd     = wl_display_get_fd(m_sWaylandState.display),
-            .events = POLLIN,
-        },
-        {
-            .fd     = m_sDBUSState.screenSaverServiceConnection ? m_sDBUSState.screenSaverServiceConnection->getEventLoopPollData().fd : 0,
-            .events = POLLIN,
-        },
-    };
+        if (!(events & (eEventMask::HUP | eEventMask::ERROR)))
+            return;
 
-    std::thread pollThr([this, &pollfds, &pollfdsCount]() {
-        while (1) {
-            int ret = poll(pollfds, pollfdsCount, 5000 /* 5 seconds, reasonable. It's because we might need to terminate */);
-            if (ret < 0) {
-                Debug::log(CRIT, "[core] Polling fds failed with {}", errno);
-                m_bTerminate = true;
-                exit(1);
-            }
-
-            for (size_t i = 0; i < pollfdsCount; ++i) {
-                if (pollfds[i].revents & POLLHUP) {
-                    Debug::log(CRIT, "[core] Disconnected from pollfd id {}", i);
-                    m_bTerminate = true;
-                    exit(1);
-                }
-            }
-
-            if (m_bTerminate)
-                break;
-
-            if (ret != 0) {
-                Debug::log(TRACE, "[core] got poll event");
-                std::lock_guard<std::mutex> lg(m_sEventLoopInternals.loopRequestMutex);
-                m_sEventLoopInternals.shouldProcess = true;
-                m_sEventLoopInternals.loopSignal.notify_all();
-            }
-        }
+        Debug::log(CRIT, "[core] Disconnected from {}", name);
+        exit(1);
     });
 
-    while (1) { // dbus events
-        // wait for being awakened
-        m_sEventLoopInternals.loopRequestMutex.unlock(); // unlock, we are ready to take events
+    if (!source) {
+        Debug::log(CRIT, "[core] Couldn't add the {} fd to the event loop: {}", name, source.error());
+        return nullptr;
+    }
 
-        std::unique_lock lk(m_sEventLoopInternals.loopMutex);
-        if (!m_sEventLoopInternals.shouldProcess) // avoid a lock if a thread managed to request something already since we .unlock()ed
-            m_sEventLoopInternals.loopSignal.wait_for(lk, std::chrono::seconds(5), [this] { return m_sEventLoopInternals.shouldProcess == true; }); // wait for events or timeout (for condition_cmd retries)
+    return *source;
+}
 
-        m_sEventLoopInternals.loopRequestMutex.lock(); // lock incoming events
+bool CHypridle::processWaylandEvents(bool read) {
+    const auto DISPLAY = m_sWaylandState.display;
 
-        if (m_bTerminate)
-            break;
-
-        m_sEventLoopInternals.shouldProcess = false;
-
-        std::lock_guard<std::mutex> lg(m_sEventLoopInternals.eventLock);
-
-        if (pollfds[0].revents & POLLIN /* dbus */) {
-            Debug::log(TRACE, "got dbus event");
-            while (m_sDBUSState.connection->processPendingEvent()) {
-                ;
+    if (read) {
+        if (wl_display_prepare_read(DISPLAY) == 0) {
+            if (wl_display_read_events(DISPLAY) < 0) {
+                Debug::log(CRIT, "[core] Wayland read failed: {}", strerror(errno));
+                return false;
             }
+        } else if (errno != EAGAIN) {
+            Debug::log(CRIT, "[core] Wayland prepare read failed: {}", strerror(errno));
+            return false;
+        }
+        // EAGAIN means there are already queued events, dispatch them below
+    }
+
+    int  dispatched = 0;
+    bool wantsWrite = false;
+    do {
+        dispatched = wl_display_dispatch_pending(DISPLAY);
+        if (dispatched < 0) {
+            Debug::log(CRIT, "[core] Wayland dispatch failed: {}", strerror(errno));
+            return false;
         }
 
-        if (pollfds[1].revents & POLLIN /* wl */) {
-            Debug::log(TRACE, "got wl event");
-            wl_display_flush(m_sWaylandState.display);
-            if (wl_display_prepare_read(m_sWaylandState.display) == 0) {
-                wl_display_read_events(m_sWaylandState.display);
-                wl_display_dispatch_pending(m_sWaylandState.display);
-            } else {
-                wl_display_dispatch(m_sWaylandState.display);
-            }
+        wantsWrite = wl_display_flush(DISPLAY) < 0;
+        if (wantsWrite && errno != EAGAIN) {
+            Debug::log(CRIT, "[core] Wayland flush failed: {}", strerror(errno));
+            return false;
+        }
+    } while (dispatched > 0);
+
+    // a full socket keeps the rest of the requests buffered, flush them once it drains
+    if (!m_sEventLoop.wayland || wantsWrite == m_sEventLoop.waylandWantsWrite)
+        return true;
+
+    const FdEventMask MASK = wantsWrite ? eEventMask::READABLE | eEventMask::WRITABLE : FdEventMask{eEventMask::READABLE};
+    if (const auto RESULT = m_sEventLoop.wayland->setMask(MASK); !RESULT) {
+        Debug::log(CRIT, "[core] Couldn't update the Wayland event mask: {}", RESULT.error());
+        return false;
+    }
+
+    m_sEventLoop.waylandWantsWrite = wantsWrite;
+    return true;
+}
+
+bool CHypridle::setupDBusLoopState(SDBusLoopState& state, sdbus::IConnection* connection, const char* name) {
+    state.connection = connection;
+
+    const auto POLLDATA = connection->getEventLoopPollData();
+
+    state.fd = addCoreSource(POLLDATA.fd, name, [this, &state](FdEventMask events) {
+        if (events & (eEventMask::READABLE | eEventMask::WRITABLE))
+            processDBusEvents(state);
+    });
+
+    // signalled by sdbus-c++ when messages got queued up outside of our processing, e.g. during a sync call
+    state.eventFd = addCoreSource(POLLDATA.eventFd, name, [this, &state](FdEventMask events) {
+        if (events & eEventMask::READABLE)
+            processDBusEvents(state);
+    });
+
+    state.timeout = m_sEventLoop.loop->addTimer(std::nullopt, [this, &state](ITimer&) {
+        // re-armed by the poll data refresh after this dispatch
+        state.deadline = std::chrono::microseconds::max();
+        processDBusEvents(state);
+    });
+
+    return state.fd && state.eventFd;
+}
+
+void CHypridle::processDBusEvents(SDBusLoopState& state) {
+    try {
+        while (state.connection->processPendingEvent()) {
+            ;
+        }
+    } catch (const sdbus::Error& e) {
+        Debug::log(CRIT, "[core] D-Bus processing failed: {}", e.what());
+        exit(1);
+    }
+}
+
+void CHypridle::updateDBusPollData(SDBusLoopState& state) {
+    // sd-bus wants its poll data refreshed before every sleep: queued writes need
+    // writability, and pending method call timeouts or already read messages need a wakeup
+    sdbus::IConnection::PollData pollData;
+    try {
+        pollData = state.connection->getEventLoopPollData();
+    } catch (const sdbus::Error& e) {
+        Debug::log(CRIT, "[core] Couldn't get the D-Bus poll data: {}", e.what());
+        exit(1);
+    }
+
+    if (const bool WANTS_WRITE = pollData.events & POLLOUT; WANTS_WRITE != state.wantsWrite) {
+        const FdEventMask MASK = WANTS_WRITE ? eEventMask::READABLE | eEventMask::WRITABLE : FdEventMask{eEventMask::READABLE};
+        if (const auto RESULT = state.fd->setMask(MASK); !RESULT) {
+            Debug::log(CRIT, "[core] Couldn't update the D-Bus event mask: {}", RESULT.error());
+            exit(1);
         }
 
-        if (pollfdsCount > 2 && pollfds[2].revents & POLLIN /* dbus2 */) {
-            Debug::log(TRACE, "got dbus event");
-            while (m_sDBUSState.screenSaverServiceConnection->processPendingEvent()) {
-                ;
-            }
-        }
+        state.wantsWrite = WANTS_WRITE;
+    }
 
-        // finalize wayland dispatching. Dispatch pending on the queue
-        int ret = 0;
-        do {
-            ret = wl_display_dispatch_pending(m_sWaylandState.display);
-            wl_display_flush(m_sWaylandState.display);
-        } while (ret > 0);
+    if (pollData.timeout == state.deadline)
+        return;
 
-        // Check condition_cmd retries for pending listeners
+    state.deadline = pollData.timeout;
+
+    const auto                                         RELATIVE = pollData.getRelativeTimeout();
+    std::optional<std::chrono::steady_clock::duration> timeout;
+    if (RELATIVE != std::chrono::microseconds::max())
+        timeout = std::chrono::duration_cast<std::chrono::steady_clock::duration>(RELATIVE);
+
+    state.timeout->updateTimeout(timeout);
+}
+
+void CHypridle::enterEventLoop() {
+    auto loop = IEventLoop::create();
+    if (!loop) {
+        Debug::log(CRIT, "[core] Couldn't create the event loop ({})", loop.error());
+        exit(1);
+    }
+
+    m_sEventLoop.loop = *loop;
+
+    m_sEventLoop.wayland = addCoreSource(wl_display_get_fd(m_sWaylandState.display), "Wayland", [this](FdEventMask events) {
+        if (!(events & (eEventMask::READABLE | eEventMask::WRITABLE)))
+            return;
+
+        if (!processWaylandEvents(sc<bool>(events & eEventMask::READABLE)))
+            exit(1);
+    });
+
+    bool dbusOk = setupDBusLoopState(m_sEventLoop.system, m_sDBUSState.connection.get(), "D-Bus system bus");
+    if (m_sDBUSState.screenSaverServiceConnection)
+        dbusOk = setupDBusLoopState(m_sEventLoop.screenSaver, m_sDBUSState.screenSaverServiceConnection.get(), "D-Bus session bus") && dbusOk;
+
+    if (!m_sEventLoop.wayland || !dbusOk) {
+        Debug::log(CRIT, "[core] Couldn't set up the event loop");
+        exit(1);
+    }
+
+    // whatever the callbacks queued up, dispatch and flush before going to sleep
+    m_sEventLoop.waylandFlush = m_sEventLoop.loop->addPostDispatch([this] {
+        if (!processWaylandEvents(false))
+            exit(1);
+    });
+
+    // last, Wayland events can emit D-Bus signals
+    m_sEventLoop.dbusPoll = m_sEventLoop.loop->addPostDispatch([this] {
+        updateDBusPollData(m_sEventLoop.system);
+
+        if (m_sEventLoop.screenSaver.connection)
+            updateDBusPollData(m_sEventLoop.screenSaver);
+    });
+
+    // Check condition_cmd retries for pending listeners
+    m_sEventLoop.conditionRetry = m_sEventLoop.loop->addTimer(std::chrono::seconds(5), [this](ITimer& self) {
         const auto now = nowMonotonic();
         for (auto& l : m_sWaylandIdleState.listeners) {
             if (!l.conditionPending || now < l.conditionRetryAt)
@@ -278,9 +365,19 @@ void CHypridle::enterEventLoop() {
                 Debug::log(LOG, "Condition still not met, retrying in {}s", l.conditionRetry);
             }
         }
-    }
+
+        self.updateTimeout(std::chrono::seconds(5));
+    });
+
+    updateDBusPollData(m_sEventLoop.system);
+    if (m_sEventLoop.screenSaver.connection)
+        updateDBusPollData(m_sEventLoop.screenSaver);
+
+    if (const auto RESULT = m_sEventLoop.loop->enterLoop(); !RESULT)
+        Debug::log(CRIT, "[core] Event loop failed: {}", RESULT.error());
 
     Debug::log(ERR, "[core] Terminated");
+    exit(1);
 }
 
 static void spawn(const std::string& args) {
