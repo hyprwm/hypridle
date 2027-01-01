@@ -27,6 +27,7 @@ listener {
     on-resume = notify-send "Welcome back!"  # command to run when activity is detected after timeout has fired.
     condition_cmd =                          # if set, run this command before on-timeout. Exit 0 = proceed, non-zero = defer
     condition_retry = 0                      # retry interval in seconds when condition_cmd defers (default: 0, no retry)
+    while_locked = false                     # if true, this listener only exists while locked (default: false)
 }
 ```
 

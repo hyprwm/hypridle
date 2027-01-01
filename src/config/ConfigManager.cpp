@@ -62,6 +62,7 @@ void CConfigManager::init() {
     m_config.addSpecialConfigValue("listener", "ignore_inhibit", Hyprlang::INT{0});
     m_config.addSpecialConfigValue("listener", "condition_cmd", Hyprlang::STRING{""});
     m_config.addSpecialConfigValue("listener", "condition_retry", Hyprlang::INT{0});
+    m_config.addSpecialConfigValue("listener", "while_locked", Hyprlang::INT{0});
 
     m_config.addConfigValue("general:lock_cmd", Hyprlang::STRING{""});
     m_config.addConfigValue("general:unlock_cmd", Hyprlang::STRING{""});
@@ -110,9 +111,10 @@ Hyprlang::CParseResult CConfigManager::postParse() {
         rule.onTimeout = std::any_cast<Hyprlang::STRING>(m_config.getSpecialConfigValue("listener", "on-timeout", k.c_str()));
         rule.onResume  = std::any_cast<Hyprlang::STRING>(m_config.getSpecialConfigValue("listener", "on-resume", k.c_str()));
 
-        rule.ignoreInhibit = std::any_cast<Hyprlang::INT>(m_config.getSpecialConfigValue("listener", "ignore_inhibit", k.c_str()));
-        rule.conditionCmd  = std::any_cast<Hyprlang::STRING>(m_config.getSpecialConfigValue("listener", "condition_cmd", k.c_str()));
+        rule.ignoreInhibit  = std::any_cast<Hyprlang::INT>(m_config.getSpecialConfigValue("listener", "ignore_inhibit", k.c_str()));
+        rule.conditionCmd   = std::any_cast<Hyprlang::STRING>(m_config.getSpecialConfigValue("listener", "condition_cmd", k.c_str()));
         rule.conditionRetry = std::any_cast<Hyprlang::INT>(m_config.getSpecialConfigValue("listener", "condition_retry", k.c_str()));
+        rule.whileLocked    = std::any_cast<Hyprlang::INT>(m_config.getSpecialConfigValue("listener", "while_locked", k.c_str()));
 
         if (timeout == -1) {
             result.setError("Category has a missing timeout setting");
@@ -123,8 +125,10 @@ Hyprlang::CParseResult CConfigManager::postParse() {
     }
 
     for (auto& r : m_vRules) {
-        Debug::log(LOG, "Registered timeout rule for {}s:\n      on-timeout: {}\n      on-resume: {}\n      ignore_inhibit: {}\n      condition_cmd: {}\n      condition_retry: {}",
-                   r.timeout, r.onTimeout, r.onResume, r.ignoreInhibit, r.conditionCmd, r.conditionRetry);
+        Debug::log(LOG,
+                   "Registered timeout rule for {}s:\n      on-timeout: {}\n      on-resume: {}\n      ignore_inhibit: {}\n"
+                   "      condition_cmd: {}\n      condition_retry: {}\n      while_locked: {}",
+                   r.timeout, r.onTimeout, r.onResume, r.ignoreInhibit, r.conditionCmd, r.conditionRetry, r.whileLocked);
     }
 
     return result;
