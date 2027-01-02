@@ -671,7 +671,7 @@ static void handleDbusNameOwnerChanged(sdbus::Message msg) {
     std::string name, oldOwner, newOwner;
     msg >> name >> oldOwner >> newOwner;
 
-    if (!newOwner.empty())
+    if (!newOwner.empty() || name != oldOwner)
         return;
 
     size_t removed = g_pHypridle->unregisterDbusInhibitCookies(oldOwner);
